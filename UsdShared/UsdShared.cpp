@@ -94,7 +94,6 @@ bool UsdShared::IsValidUsdObject(ON::object_type type)
     case ON::object_type::material_object:
     case ON::object_type::light_object: // TODO : Support
     case ON::object_type::annotation_object:
-    case ON::object_type::userdata_object:
     case ON::object_type::instance_definition: // TODO : Support
     case ON::object_type::text_dot:
     case ON::object_type::grip_object:
