@@ -158,7 +158,13 @@ ON::object_type UsdShared::GetTypeFromObject(const CRhinoObject* obj)
   }
 }
 
-void UsdShared::SetTextureCoordinatesOnMesh(const CRhinoObject& obj, ON_Mesh* pMesh, const CRhinoDoc* doc, std::map<int, ON_TextureCoordinates>& tcs)
+int UsdShared::TextureMappingChannel(const ON_Texture& texture)
+{
+  // Mapping channel is always strictly positive (zero is sometimes used as the default but it should be one).
+  return texture.m_mapping_channel_id < 1 ? 1 : (int)texture.m_mapping_channel_id;
+}
+
+void UsdShared::SetTextureCoordinatesOnMesh(const CRhinoObject& obj, ON_Mesh* pMesh, const CRhinoDoc* doc, const std::set<int>& textureMappingChannels, std::map<int, ON_TextureCoordinates>& tcs)
 {
   // instead of int as the map key use ON_UUID as a string: ON_UuidToString() and ON_UuidFromString()
   // Jussi: Pass int the default renderer guid
@@ -166,23 +172,20 @@ void UsdShared::SetTextureCoordinatesOnMesh(const CRhinoObject& obj, ON_Mesh* pM
 
   const int count = pMR == nullptr ? 0 : pMR->m_mapping_channels.Count();
 
-  if (count == 0)
+  // Surface parameter mapping cannot create a seam, so it doesn't change the mesh vertices
+  // and SetTextureCoordinates doesn't need to be called for it.
+  auto setSurfaceParameterCoordinates = [pMesh, &tcs](int mappingChannel)
   {
-    ON_TextureMapping mapping;
-    mapping.SetSurfaceParameterMapping();
-    // in this case you don't need to do the seam check thing because
-    // surface parameter mapping cannot create a seam
-    // in this case SetTextureCoordinates doesn't need to be called
-    const ON_TextureCoordinates* pTCs = pMesh->SetCachedTextureCoordinatesEx(mapping, &ON_Xform::IdentityTransformation);
-    //int idx = mapping.Index(); // zero? probably 1
-    //auto pr = std::pair<int, const ON_TextureCoordinates*>(idx, pTCs);
-    //ON_wString uuidStr;
-    //ON_UuidToString(mapping.Id(), uuidStr);
-    //auto pr = std::pair<ON_wString, const ON_TextureCoordinates*>(uuidStr, pTCs);
-    //tcs.insert(pr);
+    // No lazy evaluation: previously cached values might be out-of-date
+    const ON_TextureCoordinates* pTCs = pMesh->SetCachedTextureCoordinatesEx(ON_TextureMapping::SurfaceParameterTextureMapping, &ON_Xform::IdentityTransformation, false, true);
     // Store a copy of the cached texture coordinate set. Original set gets destroyed if ON_Mesh::m_TC array needs to be reallocated.
     if (nullptr != pTCs)
-      tcs[1] = *pTCs;
+      tcs[mappingChannel] = *pTCs;
+  };
+
+  if (count == 0)
+  {
+    setSurfaceParameterCoordinates(1);
   }
   else
   {
@@ -222,6 +225,25 @@ void UsdShared::SetTextureCoordinatesOnMesh(const CRhinoObject& obj, ON_Mesh* pM
           tcs[mc.m_mapping_channel_id] = *pTCs;
       }
     }
+  }
+
+  // A texture whose mapping channel the object has no mapping for uses mapping channel 1 instead, or
+  // surface parameter mapping if there is no channel 1 either (see ON_Texture::m_mapping_channel_id).
+  // Store those coordinates under the texture's own channel: that is the primvar its material reads.
+  for (const int mappingChannel : textureMappingChannels)
+  {
+    // Built-in channels such as WCS, screen and environment mapping are projections, not object mappings.
+    if ((unsigned int)mappingChannel >= (unsigned int)ON_Texture::MAPPING_CHANNEL::screen_based_channel)
+      continue;
+
+    if (tcs.find(mappingChannel) != tcs.end())
+      continue;
+
+    const auto channel1 = tcs.find(1);
+    if (channel1 != tcs.end())
+      tcs[mappingChannel] = channel1->second;
+    else
+      setSurfaceParameterCoordinates(mappingChannel);
   }
 }
 

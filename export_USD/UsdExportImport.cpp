@@ -114,10 +114,40 @@ bool UsdExportImport::AddMesh(std::shared_ptr<UsdPacket> packet, const UsdExport
   const CRhinoDoc* doc = packet->Object().Document();
   if (!doc) return false;
 
+  // Get the material first: the mesh needs texture coordinates for every mapping channel its textures use.
+  // 'material' must outlive 'pbrMat', which refers to it.
+  ON_UUID matId = ON_nil_uuid;
+  ON_wString matName;
+  ON_Material material;
+  std::shared_ptr<ON_PhysicallyBasedMaterial> pbrMat;
+  const CRhRdkMaterial* pMaterial = packet->Object().ObjectRdkMaterial(ON_COMPONENT_INDEX::UnsetComponentIndex);
+  if (pMaterial)
+  {
+    matId = pMaterial->InstanceId();
+    matName = pMaterial->InstanceName();
+
+#pragma warning (push)
+#pragma warning (disable: 4996)
+    material = pMaterial->SimulatedMaterial();
+#pragma warning (pop)
+    material.ToPhysicallyBased();
+    pbrMat = material.PhysicallyBased();
+  }
+
+  std::set<int> textureMappingChannels;
+  if (pbrMat)
+  {
+    const ON_ObjectArray<ON_Texture>& textures = pbrMat->Material().m_textures;
+    for (int i = 0; i < textures.Count(); i++)
+    {
+      textureMappingChannels.insert(UsdShared::TextureMappingChannel(textures[i]));
+    }
+  }
+
   std::map<int, ON_TextureCoordinates> textureCoordinatesByMappingChannel;
   // this has to be done first, before meshes vertices are read to be exported
   // because setting the texture coordinates can modify the mesh vertices
-  UsdShared::SetTextureCoordinatesOnMesh(packet->Object(), mesh, doc, textureCoordinatesByMappingChannel);
+  UsdShared::SetTextureCoordinatesOnMesh(packet->Object(), mesh, doc, textureMappingChannels, textureCoordinatesByMappingChannel);
 
   //todo: check if the m_mesh includes the changed vertices made by the SetTexttureCoordinatesOnMesh call above. If not the object has to be re-read.
   const ON_wString meshName = packet->Object().Attributes().Name();
@@ -266,25 +296,11 @@ bool UsdExportImport::AddMesh(std::shared_ptr<UsdPacket> packet, const UsdExport
     }
   }
   
-  const CRhRdkMaterial* pMaterial = packet->Object().ObjectRdkMaterial(ON_COMPONENT_INDEX::UnsetComponentIndex);
-  if (pMaterial)
+  if (pbrMat)
   {
-    ON_UUID matId = pMaterial->InstanceId();
-    ON_wString matName = pMaterial->InstanceName();
-    
-#pragma warning (push)
-#pragma warning (disable: 4996)
-    ON_Material material = pMaterial->SimulatedMaterial();
-#pragma warning (pop)
-    material.ToPhysicallyBased();
-    std::shared_ptr<ON_PhysicallyBasedMaterial> pbrMat = material.PhysicallyBased();
-    if (pbrMat)
-    {
-      ON_PhysicallyBasedMaterial& pbr = *pbrMat;
-      unsigned int docSerNo = Doc.RuntimeSerialNumber();
-      AddMaterialWithTexturesIfNotAlreadyAdded(docSerNo, matId, matName, &pbr, pbrMat->Material().m_textures);
-      BindPbrMaterialToMesh(matId, meshPath);
-    }
+    unsigned int docSerNo = Doc.RuntimeSerialNumber();
+    AddMaterialWithTexturesIfNotAlreadyAdded(docSerNo, matId, matName, pbrMat.get(), pbrMat->Material().m_textures);
+    BindPbrMaterialToMesh(matId, meshPath);
   }
 
   VtVec3fArray extents(2);
@@ -806,6 +822,49 @@ ON_wString UsdExportImport::AddMesh(const ON_Mesh* mesh, const ON_wString meshNa
   return meshPath;
 }
 
+// UsdUVTexture wrapS/wrapT for a Rhino texture wrap mode. Rhino's clamped wrap is a decal: outside the 0 to 1
+// range the texture is transparent black, not its edge pixels, so it is USD's "black" and not "clamp".
+static pxr::TfToken UsdWrapToken(ON_Texture::WRAP wrap)
+{
+  return pxr::TfToken(ON_Texture::WRAP::clamp_wrap == wrap ? "black" : "repeat");
+}
+
+// Converts a Rhino texture transform (ON_Texture::m_uvw) to UsdTransform2d inputs.
+// Returns false when the transform is the identity and no UsdTransform2d is needed.
+//
+// Rhino applies m_uvw = Scale(repeat) * Rotation * Translation(-offset) to the mesh texture coordinates.
+// UsdTransform2d computes result = R(rotation) * (scale * in) + translation, rotating counter-clockwise in degrees.
+// The translation column of m_uvw is USD's translation as it is. The 2x2 part is split into a rotation
+// and a scale per axis. This is exact for uniform repeat, or for any repeat with a rotation that is a multiple
+// of 90 degrees. USD cannot express non-uniform repeat combined with other rotations: then the rotation is
+// still exact and the scale is the closest fit for it.
+static bool GetUsdTransform2d(const ON_Xform& uvw, float& rotationDegrees, pxr::GfVec2f& scale, pxr::GfVec2f& translation)
+{
+  const double a = uvw[0][0], b = uvw[0][1];
+  const double c = uvw[1][0], d = uvw[1][1];
+
+  // Angle of the rotation closest to the 2x2 part
+  const double angle = atan2(c - b, a + d);
+  const double cosAngle = cos(angle);
+  const double sinAngle = sin(angle);
+
+  // Length of the 2x2 part's columns along the rotated axes
+  const double scaleX = cosAngle * a + sinAngle * c;
+  const double scaleY = cosAngle * d - sinAngle * b;
+
+  const double tx = uvw[0][3];
+  const double ty = uvw[1][3];
+
+  rotationDegrees = (float)(angle * ON_RADIANS_TO_DEGREES);
+  scale = pxr::GfVec2f((float)scaleX, (float)scaleY);
+  translation = pxr::GfVec2f((float)tx, (float)ty);
+
+  const double tolerance = 1e-6;
+  return fabs(angle) > tolerance
+      || fabs(scaleX - 1.0) > tolerance || fabs(scaleY - 1.0) > tolerance
+      || fabs(tx) > tolerance || fabs(ty) > tolerance;
+}
+
 void UsdExportImport::AddMaterialWithTexturesIfNotAlreadyAdded(unsigned int docSerNo, const ON_UUID& matId, const ON_wString& matName, const ON_PhysicallyBasedMaterial* pbrMaterial, const ON_ObjectArray<ON_Texture>& textures)
 {
   std::string matIdStr(ON_Helpers::ON_UUID_to_StdString(matId));
@@ -915,11 +974,12 @@ void UsdExportImport::AddMaterialWithTexturesIfNotAlreadyAdded(unsigned int docS
     UsdShared::GetValidMaterialName(onTextureFullFileName);
     std::string textureFileName = ON_Helpers::ON_wString_to_StdString(onTextureFullFileName);
     usdUVTextureSampler.CreateInput(TfToken("file"), pxr::SdfValueTypeNames->Asset).Set(pxr::SdfAssetPath(textureFileName));
+    usdUVTextureSampler.CreateInput(TfToken("wrapS"), pxr::SdfValueTypeNames->Token).Set(UsdWrapToken(t.m_wrapu));
+    usdUVTextureSampler.CreateInput(TfToken("wrapT"), pxr::SdfValueTypeNames->Token).Set(UsdWrapToken(t.m_wrapv));
 
-    // Mapping channel is always strictly positive (zero is sometimes used as the default but it should be one).
-    const int mappingChannel = t.m_mapping_channel_id < 1 ? 1 : t.m_mapping_channel_id;
+    const int mappingChannel = UsdShared::TextureMappingChannel(t);
     // Get primvar reader for the mapping channel
-    auto strIt = stReaders.find(t.m_mapping_channel_id);
+    auto strIt = stReaders.find(mappingChannel);
     if (strIt == stReaders.end())
     {
       ON_wString stReaderName;
@@ -930,22 +990,20 @@ void UsdExportImport::AddMaterialWithTexturesIfNotAlreadyAdded(unsigned int docS
     }
     pxr::UsdShadeShader& stReader = strIt->second;
 
-    ON_2dVector v = t.Repeat();
-    double scalex = v.x;
-    double scaley = v.y;
-    double rotation = t.Rotation();
+    float rotation = 0.0f;
+    pxr::GfVec2f scale(1.0f, 1.0f);
+    pxr::GfVec2f translation(0.0f, 0.0f);
 
-    if (scalex != 1.0 || scaley != 1.0 || rotation != 0.0) {
+    if (GetUsdTransform2d(t.m_uvw, rotation, scale, translation)) {
+      // A shader can't be nested inside another shader: put the transform next to the texture, under the material.
       ON_wString transformFullName;
-      transformFullName.Format(L"%s/transform2d", textureFullName.Array());
+      transformFullName.Format(L"%s/transform2d_%s", full_material_name.Array(), ttStr.Array());
       pxr::UsdShadeShader transform2d = UsdShadeShader::Define(stage, pxr::SdfPath(ON_Helpers::ON_wString_to_StdString(transformFullName)));
       transform2d.CreateIdAttr(pxr::VtValue(pxr::TfToken("UsdTransform2d")));
       transform2d.CreateInput(TfToken("in"), SdfValueTypeNames->Float2).ConnectToSource(stReader.ConnectableAPI(), TfToken("result"));
-      pxr::UsdShadeInput rotationInput = transform2d.CreateInput(TfToken("rotation"), SdfValueTypeNames->Float);
-      rotationInput.Set((float)rotation);
-      pxr::GfVec2f scaleVec((float)scalex, (float)scaley);
-      pxr::UsdShadeInput scaleInput = transform2d.CreateInput(TfToken("scale"), SdfValueTypeNames->Float2);
-      scaleInput.Set(scaleVec);
+      transform2d.CreateInput(TfToken("rotation"), SdfValueTypeNames->Float).Set(rotation);
+      transform2d.CreateInput(TfToken("scale"), SdfValueTypeNames->Float2).Set(scale);
+      transform2d.CreateInput(TfToken("translation"), SdfValueTypeNames->Float2).Set(translation);
       usdUVTextureSampler.CreateInput(TfToken("st"), pxr::SdfValueTypeNames->Float2).ConnectToSource(transform2d.ConnectableAPI(), TfToken("result"));
     }
     else
@@ -953,7 +1011,6 @@ void UsdExportImport::AddMaterialWithTexturesIfNotAlreadyAdded(unsigned int docS
       usdUVTextureSampler.CreateInput(TfToken("st"), pxr::SdfValueTypeNames->Float2).ConnectToSource(stReader.ConnectableAPI(), TfToken("result"));
     }
 
-    //todo: if (t.m_mapping_channel_id <> 1 /*or 0*/) append id to "st"
     //todo: "rgb" is probably only for colors like diffuseColor. What should it be for other props?
     usdUVTextureSampler.CreateOutput(TfToken("rgb"), pxr::SdfValueTypeNames->Float3);
     //todo: same here. typeNames->Color3f is correct for diffuseColor but not for most other pbrParam
